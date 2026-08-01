@@ -1,0 +1,472 @@
+/*!
+ * qr.js - single-file, zero-dependency QR encoder. 
+ *
+ * - Byte mode, versions 1–40, EC levels L/M/Q/H (ISO/IEC 18004)
+ * - works as a plain <script>, as an ES import via <script type="module">, or in Node.
+ * - no libraries/external bullshit 
+ * Quick start:
+ *   const qr = QR.encode('monero:84Abc...?tx_amount=0.25');  // put whatever you want
+ *   QR.toCanvas(qr, document.getElementById('myCanvas'));    // hi-res canvas
+ *   img.src = QR.toPngDataUri(qr);                           // <img> one-liner
+ *   container.innerHTML = QR.toSvg(qr);                      // inline vector
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.QR = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+'use strict';
+
+// ---------------- Galois Field GF(256), primitive polynomial 0x11D ----------
+// GEXP[i] = alpha^i, GLOG[alpha^i] = i: multiplication becomes exponent addition.
+const GEXP = new Uint8Array(512);
+const GLOG = new Uint8Array(256);
+{
+  let x = 1;
+  for (let i = 0; i < 255; i++) {
+    GEXP[i] = x;
+    GLOG[x] = i;
+    x <<= 1;                    // multiply by alpha (i.e. by x)
+    if (x & 0x100) x ^= 0x11D;  // reduce mod x^8 + x^4 + x^3 + x^2 + 1
+  }
+  for (let i = 255; i < 512; i++) GEXP[i] = GEXP[i - 255];
+}
+function gmul(a, b) {
+  if (a === 0 || b === 0) return 0;
+  return GEXP[GLOG[a] + GLOG[b]];
+}
+
+// ---------------- Reed–Solomon ----------------------------------------------
+// Generator polynomial (x - a^0)(x - a^1)...(x - a^(deg-1)), highest degree first.
+function rsGeneratorPoly(degree) {
+  let poly = [1]; // lowest-degree-first while building
+  for (let i = 0; i < degree; i++) {
+    const next = new Array(poly.length + 1).fill(0);
+    for (let j = 0; j < poly.length; j++) {
+      next[j]     ^= gmul(poly[j], GEXP[i]); // * alpha^i term
+      next[j + 1] ^= poly[j];                // * x term
+    }
+    poly = next;
+  }
+  return poly.reverse();
+}
+// EC codewords = remainder of data(x)·x^ec divided by the generator (long division).
+function rsRemainder(data, ecCount) {
+  const gen = rsGeneratorPoly(ecCount);
+  const buf = data.concat(new Array(ecCount).fill(0));
+  for (let i = 0; i < data.length; i++) {
+    const coef = buf[i];
+    if (coef !== 0) {
+      for (let j = 0; j < gen.length; j++) buf[i + j] ^= gmul(gen[j], coef);
+    }
+  }
+  return buf.slice(data.length);
+}
+
+// ---------------- ISO 18004 constant tables, versions 1–40 ------------------
+//(moon runes) 
+const RS_BLOCKS = { // [numBlocks, totalCodewords, dataCodewords] per group
+  1:{L:[[1,26,19]],M:[[1,26,16]],Q:[[1,26,13]],H:[[1,26,9]]},
+  2:{L:[[1,44,34]],M:[[1,44,28]],Q:[[1,44,22]],H:[[1,44,16]]},
+  3:{L:[[1,70,55]],M:[[1,70,44]],Q:[[2,35,17]],H:[[2,35,13]]},
+  4:{L:[[1,100,80]],M:[[2,50,32]],Q:[[2,50,24]],H:[[4,25,9]]},
+  5:{L:[[1,134,108]],M:[[2,67,43]],Q:[[2,33,15],[2,34,16]],H:[[2,33,11],[2,34,12]]},
+  6:{L:[[2,86,68]],M:[[4,43,27]],Q:[[4,43,19]],H:[[4,43,15]]},
+  7:{L:[[2,98,78]],M:[[4,49,31]],Q:[[2,32,14],[4,33,15]],H:[[4,39,13],[1,40,14]]},
+  8:{L:[[2,121,97]],M:[[2,60,38],[2,61,39]],Q:[[4,40,18],[2,41,19]],H:[[4,40,14],[2,41,15]]},
+  9:{L:[[2,146,116]],M:[[3,58,36],[2,59,37]],Q:[[4,36,16],[4,37,17]],H:[[4,36,12],[4,37,13]]},
+  10:{L:[[2,86,68],[2,87,69]],M:[[4,69,43],[1,70,44]],Q:[[6,43,19],[2,44,20]],H:[[6,43,15],[2,44,16]]},
+  11:{L:[[4,101,81]],M:[[1,80,50],[4,81,51]],Q:[[4,50,22],[4,51,23]],H:[[3,36,12],[8,37,13]]},
+  12:{L:[[2,116,92],[2,117,93]],M:[[6,58,36],[2,59,37]],Q:[[4,46,20],[6,47,21]],H:[[7,42,14],[4,43,15]]},
+  13:{L:[[4,133,107]],M:[[8,59,37],[1,60,38]],Q:[[8,44,20],[4,45,21]],H:[[12,33,11],[4,34,12]]},
+  14:{L:[[3,145,115],[1,146,116]],M:[[4,64,40],[5,65,41]],Q:[[11,36,16],[5,37,17]],H:[[11,36,12],[5,37,13]]},
+  15:{L:[[5,109,87],[1,110,88]],M:[[5,65,41],[5,66,42]],Q:[[5,54,24],[7,55,25]],H:[[11,36,12],[7,37,13]]},
+  16:{L:[[5,122,98],[1,123,99]],M:[[7,73,45],[3,74,46]],Q:[[15,43,19],[2,44,20]],H:[[3,45,15],[13,46,16]]},
+  17:{L:[[1,135,107],[5,136,108]],M:[[10,74,46],[1,75,47]],Q:[[1,50,22],[15,51,23]],H:[[2,42,14],[17,43,15]]},
+  18:{L:[[5,150,120],[1,151,121]],M:[[9,69,43],[4,70,44]],Q:[[17,50,22],[1,51,23]],H:[[2,42,14],[19,43,15]]},
+  19:{L:[[3,141,113],[4,142,114]],M:[[3,70,44],[11,71,45]],Q:[[17,47,21],[4,48,22]],H:[[9,39,13],[16,40,14]]},
+  20:{L:[[3,135,107],[5,136,108]],M:[[3,67,41],[13,68,42]],Q:[[15,54,24],[5,55,25]],H:[[15,43,15],[10,44,16]]},
+  21:{L:[[4,144,116],[4,145,117]],M:[[17,68,42]],Q:[[17,50,22],[6,51,23]],H:[[19,46,16],[6,47,17]]},
+  22:{L:[[2,139,111],[7,140,112]],M:[[17,74,46]],Q:[[7,54,24],[16,55,25]],H:[[34,37,13]]},
+  23:{L:[[4,151,121],[5,152,122]],M:[[4,75,47],[14,76,48]],Q:[[11,54,24],[14,55,25]],H:[[16,45,15],[14,46,16]]},
+  24:{L:[[6,147,117],[4,148,118]],M:[[6,73,45],[14,74,46]],Q:[[11,54,24],[16,55,25]],H:[[30,46,16],[2,47,17]]},
+  25:{L:[[8,132,106],[4,133,107]],M:[[8,75,47],[13,76,48]],Q:[[7,54,24],[22,55,25]],H:[[22,45,15],[13,46,16]]},
+  26:{L:[[10,142,114],[2,143,115]],M:[[19,74,46],[4,75,47]],Q:[[28,50,22],[6,51,23]],H:[[33,46,16],[4,47,17]]},
+  27:{L:[[8,152,122],[4,153,123]],M:[[22,73,45],[3,74,46]],Q:[[8,53,23],[26,54,24]],H:[[12,45,15],[28,46,16]]},
+  28:{L:[[3,147,117],[10,148,118]],M:[[3,73,45],[23,74,46]],Q:[[4,54,24],[31,55,25]],H:[[11,45,15],[31,46,16]]},
+  29:{L:[[7,146,116],[7,147,117]],M:[[21,73,45],[7,74,46]],Q:[[1,53,23],[37,54,24]],H:[[19,45,15],[26,46,16]]},
+  30:{L:[[5,145,115],[10,146,116]],M:[[19,75,47],[10,76,48]],Q:[[15,54,24],[25,55,25]],H:[[23,45,15],[25,46,16]]},
+  31:{L:[[13,145,115],[3,146,116]],M:[[2,74,46],[29,75,47]],Q:[[42,54,24],[1,55,25]],H:[[23,45,15],[28,46,16]]},
+  32:{L:[[17,145,115]],M:[[10,74,46],[23,75,47]],Q:[[10,54,24],[35,55,25]],H:[[19,45,15],[35,46,16]]},
+  33:{L:[[17,145,115],[1,146,116]],M:[[14,74,46],[21,75,47]],Q:[[29,54,24],[19,55,25]],H:[[11,45,15],[46,46,16]]},
+  34:{L:[[13,145,115],[6,146,116]],M:[[14,74,46],[23,75,47]],Q:[[44,54,24],[7,55,25]],H:[[59,46,16],[1,47,17]]},
+  35:{L:[[12,151,121],[7,152,122]],M:[[12,75,47],[26,76,48]],Q:[[39,54,24],[14,55,25]],H:[[22,45,15],[41,46,16]]},
+  36:{L:[[6,151,121],[14,152,122]],M:[[6,75,47],[34,76,48]],Q:[[46,54,24],[10,55,25]],H:[[2,45,15],[64,46,16]]},
+  37:{L:[[17,152,122],[4,153,123]],M:[[29,74,46],[14,75,47]],Q:[[49,54,24],[10,55,25]],H:[[24,45,15],[46,46,16]]},
+  38:{L:[[4,152,122],[18,153,123]],M:[[13,74,46],[32,75,47]],Q:[[48,54,24],[14,55,25]],H:[[42,45,15],[32,46,16]]},
+  39:{L:[[20,147,117],[4,148,118]],M:[[40,75,47],[7,76,48]],Q:[[43,54,24],[22,55,25]],H:[[10,45,15],[67,46,16]]},
+  40:{L:[[19,148,118],[6,149,119]],M:[[18,75,47],[31,76,48]],Q:[[34,54,24],[34,55,25]],H:[[20,45,15],[61,46,16]]},
+};
+const ALIGN_POS = {
+  1:[],
+  2:[6,18],
+  3:[6,22],
+  4:[6,26],
+  5:[6,30],
+  6:[6,34],
+  7:[6,22,38],
+  8:[6,24,42],
+  9:[6,26,46],
+  10:[6,28,50],
+  11:[6,30,54],
+  12:[6,32,58],
+  13:[6,34,62],
+  14:[6,26,46,66],
+  15:[6,26,48,70],
+  16:[6,26,50,74],
+  17:[6,30,54,78],
+  18:[6,30,56,82],
+  19:[6,30,58,86],
+  20:[6,34,62,90],
+  21:[6,28,50,72,94],
+  22:[6,26,50,74,98],
+  23:[6,30,54,78,102],
+  24:[6,28,54,80,106],
+  25:[6,32,58,84,110],
+  26:[6,30,58,86,114],
+  27:[6,34,62,90,118],
+  28:[6,26,50,74,98,122],
+  29:[6,30,54,78,102,126],
+  30:[6,26,52,78,104,130],
+  31:[6,30,56,82,108,134],
+  32:[6,34,60,86,112,138],
+  33:[6,30,58,86,114,142],
+  34:[6,34,62,90,118,146],
+  35:[6,30,54,78,102,126,150],
+  36:[6,24,50,76,102,128,154],
+  37:[6,28,54,80,106,132,158],
+  38:[6,32,58,84,110,136,162],
+  39:[6,26,54,82,110,138,166],
+  40:[6,30,58,86,114,142,170],
+};
+
+// ---------------- Capacity / version selection -------------------------------
+function dataCapacityBytes(version, level) {
+  let dataCW = 0;
+  for (const [num, total, data] of RS_BLOCKS[version][level]) dataCW += num * data;
+  const countBits = version <= 9 ? 8 : 16; // byte-mode char-count field width
+  return Math.floor((dataCW * 8 - 4 - countBits) / 8);
+}
+function chooseVersion(byteLen, level) {
+  for (let v = 1; v <= 40; v++) if (dataCapacityBytes(v, level) >= byteLen) return v;
+  throw new Error('Input too long: ' + byteLen + ' bytes exceeds ' +
+    dataCapacityBytes(40, level) + ' byte max at level ' + level);
+}
+
+// ---------------- Segment -> codewords -> RS blocks -> interleave ------------
+function buildCodewords(bytes, version, level) {
+  const blockSpecs = RS_BLOCKS[version][level];
+  let totalDataCW = 0;
+  for (const [num, total, data] of blockSpecs) totalDataCW += num * data;
+
+  const bits = [];
+  const put = (value, length) => {
+    for (let i = length - 1; i >= 0; i--) bits.push((value >>> i) & 1);
+  };
+  put(0b0100, 4);                              // mode indicator: byte
+  put(bytes.length, version <= 9 ? 8 : 16);    // character count
+  for (const b of bytes) put(b, 8);
+
+  const capBits = totalDataCW * 8;
+  put(0, Math.min(4, capBits - bits.length));  // terminator (up to 4 zero bits)
+  while (bits.length % 8 !== 0) bits.push(0);  // pad to byte boundary
+  const pad = [0xEC, 0x11];                    // spec-mandated alternating pad
+  let p = 0;
+  while (bits.length < capBits) put(pad[p++ % 2], 8);
+
+  const dataCW = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let b = 0;
+    for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
+    dataCW.push(b);
+  }
+
+  // split into blocks + EC remainder per block
+  const blocks = [], ecBlocks = [];
+  let ecPerBlock = 0, off = 0;
+  for (const [num, total, data] of blockSpecs) {
+    ecPerBlock = total - data; // constant across groups per spec
+    for (let i = 0; i < num; i++) {
+      const block = dataCW.slice(off, off + data);
+      off += data;
+      blocks.push(block);
+      ecBlocks.push(rsRemainder(block, ecPerBlock));
+    }
+  }
+
+  // interleave data codewords, then EC codewords
+  const out = [];
+  let maxData = 0;
+  for (const b of blocks) maxData = Math.max(maxData, b.length);
+  for (let i = 0; i < maxData; i++)
+    for (const b of blocks) if (i < b.length) out.push(b[i]);
+  for (let i = 0; i < ecPerBlock; i++)
+    for (const b of ecBlocks) out.push(b[i]);
+  return out;
+}
+
+// ---------------- Function patterns ------------------------------------------
+function makeMatrix(version) {
+  const size = 17 + 4 * version;
+  const m = Array.from({ length: size }, () => new Array(size).fill(null));
+  const isFunc = Array.from({ length: size }, () => new Array(size).fill(false));
+  const set = (r, c, v) => { m[r][c] = v; isFunc[r][c] = true; };
+
+  // finder patterns + light separators
+  const finder = (r0, c0) => {
+    for (let r = -1; r <= 7; r++) for (let c = -1; c <= 7; c++) {
+      const rr = r0 + r, cc = c0 + c;
+      if (rr < 0 || rr >= size || cc < 0 || cc >= size) continue;
+      const dark = (r >= 0 && r <= 6 && (c === 0 || c === 6)) ||
+                   (c >= 0 && c <= 6 && (r === 0 || r === 6)) ||
+                   (r >= 2 && r <= 4 && c >= 2 && c <= 4);
+      set(rr, cc, dark);
+    }
+  };
+  finder(0, 0); finder(0, size - 7); finder(size - 7, 0);
+
+  // timing patterns
+  for (let i = 8; i < size - 8; i++) {
+    if (!isFunc[6][i]) set(6, i, i % 2 === 0);
+    if (!isFunc[i][6]) set(i, 6, i % 2 === 0);
+  }
+
+  // alignment patterns — skip only the three finder-corner combos.
+  // Centers on the timing pattern are real and must be drawn
+  // (their ring pattern coincides with the timing stripe by design).
+  const pos = ALIGN_POS[version];
+  const last = pos.length - 1;
+  for (let i = 0; i <= last; i++) for (let j = 0; j <= last; j++) {
+    if ((i === 0 && j === 0) || (i === 0 && j === last) || (i === last && j === 0)) continue;
+    const r = pos[i], c = pos[j];
+    for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++)
+      set(r + dr, c + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+  }
+
+  // reserve format info areas (real values written after masking)
+  for (let i = 0; i < 9; i++) {
+    if (!isFunc[8][i]) set(8, i, false);
+    if (!isFunc[i][8]) set(i, 8, false);
+  }
+  for (let i = 0; i < 8; i++) {
+    if (!isFunc[8][size - 1 - i]) set(8, size - 1 - i, false);
+    if (!isFunc[size - 1 - i][8]) set(size - 1 - i, 8, false);
+  }
+  set(size - 8, 8, true); // the always-dark module
+
+  // version info areas (v >= 7)
+  if (version >= 7) {
+    for (let i = 0; i < 18; i++) {
+      set(Math.floor(i / 3), i % 3 + size - 11, false);
+      set(i % 3 + size - 11, Math.floor(i / 3), false);
+    }
+  }
+  return { m, isFunc, size };
+}
+
+// ---------------- BCH codes for format / version info ------------------------
+function bchDigit(n) { let d = 0; while (n !== 0) { d++; n >>>= 1; } return d; }
+function bchRemainder(data, gen) {
+  let d = data;
+  while (bchDigit(d) >= bchDigit(gen)) d ^= gen << (bchDigit(d) - bchDigit(gen));
+  return d;
+}
+const G15 = 0b10100110111;             // format generator, BCH(15,5)
+const G18 = 0b1111100100101;           // version generator, BCH(18,6)
+const FORMAT_MASK = 0b101010000010010; // guarantees format info is never all-zero
+const LEVEL_BITS = { L: 1, M: 0, Q: 3, H: 2 };
+
+function formatBits(level, maskId) {
+  const data = (LEVEL_BITS[level] << 3) | maskId;
+  return ((data << 10) | bchRemainder(data << 10, G15)) ^ FORMAT_MASK;
+}
+function versionBits(version) {
+  return (version << 12) | bchRemainder(version << 12, G18);
+}
+function placeFormat(m, size, bits) {
+  for (let i = 0; i < 15; i++) {
+    const mod = ((bits >> i) & 1) === 1;
+    // copy 1: around the top-left finder
+    if (i < 6) m[i][8] = mod;
+    else if (i < 8) m[i + 1][8] = mod;   // hop the timing row
+    else m[size - 15 + i][8] = mod;
+    // copy 2: split under top-right / beside bottom-left finders
+    if (i < 8) m[8][size - i - 1] = mod;
+    else if (i < 9) m[8][15 - i] = mod;  // hop the timing column
+    else m[8][15 - i - 1] = mod;
+  }
+}
+function placeVersion(m, size, bits) {
+  for (let i = 0; i < 18; i++) {
+    const mod = ((bits >> i) & 1) === 1;
+    m[Math.floor(i / 3)][i % 3 + size - 11] = mod;
+    m[i % 3 + size - 11][Math.floor(i / 3)] = mod;
+  }
+}
+
+// ---------------- Zigzag data placement + the 8 mask formulas ----------------
+const MASKS = [
+  (r, c) => (r + c) % 2 === 0,
+  (r, c) => r % 2 === 0,
+  (r, c) => c % 3 === 0,
+  (r, c) => (r + c) % 3 === 0,
+  (r, c) => (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0,
+  (r, c) => ((r * c) % 2) + ((r * c) % 3) === 0,
+  (r, c) => (((r * c) % 2) + ((r * c) % 3)) % 2 === 0,
+  (r, c) => (((r + c) % 2) + ((r * c) % 3)) % 2 === 0,
+];
+function placeData(m, isFunc, size, cw, maskId) {
+  const mask = MASKS[maskId];
+  let byteIndex = 0, bitIndex = 7, row = size - 1, inc = -1;
+  // two-module-wide columns, right to left, snaking; timing column 6 is skipped
+  for (let col = size - 1; col > 0; col -= 2) {
+    if (col === 6) col--;
+    while (true) {
+      for (let c = 0; c < 2; c++) {
+        const cc = col - c;
+        if (!isFunc[row][cc]) {
+          let dark = false;
+          if (byteIndex < cw.length) dark = ((cw[byteIndex] >>> bitIndex) & 1) === 1;
+          if (mask(row, cc)) dark = !dark;
+          m[row][cc] = dark;
+          if (--bitIndex === -1) { byteIndex++; bitIndex = 7; }
+        }
+      }
+      row += inc;
+      if (row < 0 || row >= size) { row -= inc; inc = -inc; break; }
+    }
+  }
+}
+
+// ---------------- Penalty scoring (ISO rules N1–N4) --------------------------
+function penalty(m, size) {
+  let score = 0;
+  // N1: runs of >=5 same-colored modules, rows and columns
+  for (let dir = 0; dir < 2; dir++) {
+    for (let i = 0; i < size; i++) {
+      let run = 1;
+      for (let j = 1; j < size; j++) {
+        const cur = dir ? m[j][i] : m[i][j];
+        const prev = dir ? m[j - 1][i] : m[i][j - 1];
+        if (cur === prev) {
+          run++;
+          if (j === size - 1 && run >= 5) score += 3 + (run - 5);
+        } else {
+          if (run >= 5) score += 3 + (run - 5);
+          run = 1;
+        }
+      }
+    }
+  }
+  // N2: 2x2 same-color blocks
+  for (let r = 0; r < size - 1; r++)
+    for (let c = 0; c < size - 1; c++)
+      if (m[r][c] === m[r][c + 1] && m[r][c] === m[r + 1][c] && m[r][c] === m[r + 1][c + 1])
+        score += 3;
+  // N3: 1011101 finder-lookalike flanked by 0000
+  const pat1 = [true,false,true,true,true,false,true,false,false,false,false];
+  const pat2 = [false,false,false,false,true,false,true,true,true,false,true];
+  for (let dir = 0; dir < 2; dir++) {
+    for (let i = 0; i < size; i++) {
+      for (let j = 0; j <= size - 11; j++) {
+        let ok1 = true, ok2 = true;
+        for (let k = 0; k < 11; k++) {
+          const v = dir ? m[j + k][i] : m[i][j + k];
+          if (v !== pat1[k]) ok1 = false;
+          if (v !== pat2[k]) ok2 = false;
+          if (!ok1 && !ok2) break;
+        }
+        if (ok1) score += 40;
+        if (ok2) score += 40;
+      }
+    }
+  }
+  // N4: dark proportion, 10 points per 5% away from 50%
+  let dark = 0;
+  for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) if (m[r][c]) dark++;
+  score += Math.floor(Math.abs((dark * 100) / (size * size) - 50) / 5) * 10;
+  return score;
+}
+
+
+
+/**
+ * Encode any string (UTF-8) as a QR symbol.
+ * @param {string} text   Anything: a URL, a monero: URI, plain text...
+ * @param {string} level  'L' | 'M' (default) | 'Q' | 'H'
+ * @returns {{modules: boolean[][], size: number, version: number, mask: number, level: string}}
+ */
+function encode(text, level = 'M') {
+  if (!(level in LEVEL_BITS)) throw new Error('EC level must be one of L, M, Q, H');
+  const bytes = Array.from(new TextEncoder().encode(text));
+  const version = chooseVersion(bytes.length, level);
+  const codewords = buildCodewords(bytes, version, level);
+
+  let best = null, bestScore = Infinity, bestMask = -1;
+  for (let maskId = 0; maskId < 8; maskId++) {
+    const { m, isFunc, size } = makeMatrix(version);
+    placeData(m, isFunc, size, codewords, maskId);
+    placeFormat(m, size, formatBits(level, maskId));
+    if (version >= 7) placeVersion(m, size, versionBits(version));
+    const score = penalty(m, size);
+    if (score < bestScore) { bestScore = score; best = { m, size }; bestMask = maskId; }
+  }
+  return { modules: best.m, size: best.size, version, mask: bestMask, level };
+}
+
+/**
+ * Draw onto a <canvas>. The canvas is resized to at least minPixels wide
+ * (crisp integer module scaling, spec-required 4-module quiet zone included).
+ * Style the display size with CSS; the backing store stays hi-res for phones.
+ */
+function toCanvas(qr, canvas, { minPixels = 1200, quietZone = 4, dark = '#000', light = '#fff' } = {}) {
+  const scale = Math.max(4, Math.ceil(minPixels / (qr.size + quietZone * 2)));
+  const px = (qr.size + quietZone * 2) * scale;
+  canvas.width = px;
+  canvas.height = px;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = light;
+  ctx.fillRect(0, 0, px, px);
+  ctx.fillStyle = dark;
+  for (let r = 0; r < qr.size; r++)
+    for (let c = 0; c < qr.size; c++)
+      if (qr.modules[r][c])
+        ctx.fillRect((c + quietZone) * scale, (r + quietZone) * scale, scale, scale);
+  return canvas;
+}
+
+/** PNG data URI (browser only). drop straight into an <img src>. */
+function toPngDataUri(qr, options) {
+  const canvas = toCanvas(qr, document.createElement('canvas'), options);
+  return canvas.toDataURL('image/png');
+}
+
+/** Standalone SVG string. resolution-independent, safe to inline or serve. */
+function toSvg(qr, quietZone = 4) {
+  const size = qr.size, dim = size + quietZone * 2;
+  let rects = '';
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      if (!qr.modules[r][c]) continue;
+      // merge horizontal runs into single rects to keep output small
+      let run = 1;
+      while (c + run < size && qr.modules[r][c + run]) run++;
+      rects += `<rect x="${c + quietZone}" y="${r + quietZone}" width="${run}" height="1"/>`;
+      c += run - 1;
+    }
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" shape-rendering="crispEdges">` +
+    `<rect width="${dim}" height="${dim}" fill="#fff"/><g fill="#000">${rects}</g></svg>`;
+}
+
+return { encode, toCanvas, toPngDataUri, toSvg, dataCapacityBytes };
+});
