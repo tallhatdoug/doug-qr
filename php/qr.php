@@ -4,7 +4,7 @@
  *
  * - Byte mode, versions 1–40, all four EC levels (ISO/IEC 18004)
  * - Reed–Solomon over GF(256) implemented by hand (no bcmath needed; every value fits comfortably in a native int)
- * - Pure-PHP PNG writer (needs only zlib's gzcompress, bundled with PHP)
+ * - Pure-PHP PNG writer (uses zlib's gzcompress which is bundled with PHP)
  *   and an SVG writer that needs nothing at all
  *
  * Usage:
@@ -501,7 +501,7 @@ final class QR
         ];
     }
 
-    // ---------------- PNG writer (pure PHP: pack + crc32 + gzcompress) ------
+    // ---------------- PNG writer (pack + crc32 + gzcompress) ------
     /**
      * Render as an 8-bit grayscale PNG. $minPixels controls resolution: the
      * module scale is chosen so the image is at least this many pixels wide.
@@ -537,7 +537,7 @@ final class QR
             . $chunk('IEND', '');
     }
 
-    // ---------------- "mom can we buy SVG writer?"----"we have SVG writer at home, honey"---------------
+    // ----------------SVG writer ---------------
     public static function toSvg(array $qr, int $quietZone = 4): string
     {
         $size = $qr['size'];
